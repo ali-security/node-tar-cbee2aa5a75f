@@ -3603,7 +3603,7 @@ t.test('CVE-2026-31802 symlink escape after root strip', t => {
     {
       path: 'a/benign',
       type: 'SymbolicLink',
-      linkpath: 'c:x/../y',
+      linkpath: 'c:../y',
     },
     '',
     '',
@@ -3633,7 +3633,7 @@ t.test('CVE-2026-31802 symlink escape after root strip', t => {
     if (!isWindows) {
       const symPath = path.resolve(cwd, 'a/benign')
       t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
-      t.equal(fs.readlinkSync(symPath), 'x/../y')
+      t.equal(fs.readlinkSync(symPath), '../y')
     }
     t.end()
   }
@@ -4026,7 +4026,7 @@ t.test('linkpath may not use .. to escape the extraction directory', {
         '../../oh/no'],
       ['TAR_ENTRY_INFO', 'stripping / from absolute linkpath',
         '/../a/target'],
-      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory',
+      ['TAR_ENTRY_ERROR', 'linkpath contains \'..\' after a path portion',
         'a\\b/../../../escape'],
     ], 'each unsafe linkpath is warned about')
     t.end()
@@ -4191,18 +4191,6 @@ t.test('no linking through a symlink', t => {
     t.test(type, t => {
       const exploit = makeTar([
         {
-          type: 'SymbolicLink',
-          path: 'a/b/up',
-          linkpath: '../..',
-          mode: 0o755,
-        },
-        {
-          type: 'SymbolicLink',
-          path: 'a/b/escape',
-          linkpath: 'up/..',
-          mode: 0o755,
-        },
-        {
           type,
           path: 'exploit',
           linkpath: 'a/b/escape/exploited-file',
@@ -4211,10 +4199,16 @@ t.test('no linking through a symlink', t => {
         '',
         '',
       ])
-      const setup = t => path.resolve(t.testdir({
-        x: {},
-        'exploited-file': 'original content',
-      }), 'x')
+      const setup = t => {
+        const cwd = path.resolve(t.testdir({
+          x: { a: { b: {} } },
+          'exploited-file': 'original content',
+        }), 'x')
+        // An archive cannot make a symlink that leaves the
+        // directory, so this one is on disk before the extraction.
+        fs.symlinkSync('../../..', cwd + '/a/b/escape', 'junction')
+        return cwd
+      }
       const check = t => {
         fs.writeFileSync(t.testdirName + '/x/exploit', 'pwned')
         t.equal(

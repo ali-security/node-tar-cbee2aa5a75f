@@ -93,6 +93,26 @@ t.test('unicode shenanigans', t => {
   t.notOk(reserve([cafePath2], cafe2))
 })
 
+t.test('case folding shenanigans', t => {
+  t.plan(6)
+  let didLig = false
+  let didExpanded = false
+  const lig = done => {
+    t.equal(didLig, false, 'did ligature only once')
+    t.equal(didExpanded, false, 'did ligature before expansion')
+    didLig = true
+    setTimeout(done)
+  }
+  const expanded = done => {
+    t.equal(didLig, true, 'did ligature before expansion')
+    t.equal(didExpanded, false, 'did expansion only once')
+    didExpanded = true
+    done()
+  }
+  t.ok(reserve(['l/i/g/ﬀ'], lig), 'ligature starts right away')
+  t.notOk(reserve(['l/i/g/FF'], expanded), 'expansion waits for the ligature')
+})
+
 t.test('absolute paths and trailing slash', t => {
   let calledA1 = false
   let calledA2 = false

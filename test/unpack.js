@@ -3455,3 +3455,124 @@ t.test('recognize C:.. as a dot path part in hardlink linkpath', t => {
 
   t.end()
 })
+
+t.test('drive-relative c:.. is checked for .. after stripping the root', t => {
+  // `c:../x` is split into ['c:..', 'x'] which has no '..' part, but once
+  // the drive-relative root is stripped it becomes '../x'
+  const dir = t.testdir({
+    'secret.txt': 'ORIGINAL DATA',
+  })
+  const secretFile = path.resolve(dir, 'secret.txt')
+
+  const data = makeTar([
+    {
+      path: 'exploit_hard1',
+      type: 'Link',
+      linkpath: 'C:../secret.txt',
+    },
+    {
+      path: 'exploit_hard2',
+      type: 'Link',
+      linkpath: 'c:..\\secret.txt',
+    },
+    {
+      path: 'exploit_hard3',
+      type: 'Link',
+      linkpath: 'C:C:../secret.txt',
+    },
+    {
+      path: 'C:../escape1.txt',
+      type: 'File',
+      size: 1,
+    },
+    'a',
+    {
+      path: 'c:..\\escape2.txt',
+      type: 'File',
+      size: 1,
+    },
+    'b',
+    {
+      path: 'C:C:../escape3.txt',
+      type: 'File',
+      size: 1,
+    },
+    'c',
+    {
+      path: 'C:foo',
+      type: 'File',
+      size: 1,
+    },
+    'd',
+    {
+      path: 'winrootdotslink',
+      type: 'SymbolicLink',
+      linkpath: 'c:..\\foo\\bar',
+    },
+    '',
+    '',
+  ])
+
+  const check = (cwd, warnings, t) => {
+    t.strictSame(warnings.filter(w => w[2] !== 'winrootdotslink'), [
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'", 'exploit_hard1'],
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'", 'exploit_hard2'],
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'", 'exploit_hard3'],
+      ['TAR_ENTRY_ERROR', "path contains '..'", 'C:../escape1.txt'],
+      ['TAR_ENTRY_ERROR', "path contains '..'", 'c:..\\escape2.txt'],
+      ['TAR_ENTRY_ERROR', "path contains '..'", 'C:C:../escape3.txt'],
+      ['TAR_ENTRY_INFO', 'stripping C: from absolute path', 'C:foo'],
+    ])
+
+    // hardlinks were not created, and the secret file is untouched
+    for (const h of ['exploit_hard1', 'exploit_hard2', 'exploit_hard3']) {
+      t.throws(() => fs.lstatSync(path.resolve(cwd, h)), { code: 'ENOENT' })
+    }
+    t.equal(fs.readFileSync(secretFile, 'utf8'), 'ORIGINAL DATA')
+
+    // nothing was written outside of the extraction target
+    for (const f of ['escape1.txt', 'escape2.txt', 'escape3.txt']) {
+      t.throws(() => fs.lstatSync(path.resolve(dir, f)), { code: 'ENOENT' })
+    }
+
+    // a drive-relative path without .. just has the root stripped
+    t.equal(fs.readFileSync(path.resolve(cwd, 'foo'), 'utf8'), 'd')
+
+    // symlink linkpaths are not subject to the .. check
+    t.notOk(warnings.some(w => w[2] === 'winrootdotslink' &&
+      w[1] === "linkpath contains '..'"), 'symlink not rejected')
+    if (!isWindows) {
+      const symPath = path.resolve(cwd, 'winrootdotslink')
+      t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
+      t.equal(fs.readlinkSync(symPath), 'c:..\\foo\\bar')
+    }
+    t.end()
+  }
+
+  t.test('async', t => {
+    const warnings = []
+    const cwd = path.resolve(dir, 'async')
+    mkdirp.sync(cwd)
+    new Unpack({
+      cwd,
+      onwarn: (c, w, { entry }) =>
+        warnings.push([c, w, entry.header.path]),
+    })
+      .on('close', () => check(cwd, warnings, t))
+      .end(data)
+  })
+
+  t.test('sync', t => {
+    const warnings = []
+    const cwd = path.resolve(dir, 'sync')
+    mkdirp.sync(cwd)
+    new UnpackSync({
+      cwd,
+      onwarn: (c, w, { entry }) =>
+        warnings.push([c, w, entry.header.path]),
+    }).end(data)
+    check(cwd, warnings, t)
+  })
+
+  t.end()
+})

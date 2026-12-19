@@ -3538,14 +3538,16 @@ t.test('drive-relative c:.. is checked for .. after stripping the root', t => {
     // a drive-relative path without .. just has the root stripped
     t.equal(fs.readFileSync(path.resolve(cwd, 'foo'), 'utf8'), 'd')
 
-    // symlink linkpaths are not subject to the .. check
+    // symlink linkpaths are not subject to the .. check, they are only
+    // rejected when the linkpath escapes once the root is stripped
     t.notOk(warnings.some(w => w[2] === 'winrootdotslink' &&
-      w[1] === "linkpath contains '..'"), 'symlink not rejected')
-    if (!isWindows) {
-      const symPath = path.resolve(cwd, 'winrootdotslink')
-      t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
-      t.equal(fs.readlinkSync(symPath), 'c:..\\foo\\bar')
-    }
+      w[1] === "linkpath contains '..'"), 'symlink not rejected for ..')
+    t.strictSame(warnings.filter(w => w[2] === 'winrootdotslink'), [
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory',
+        'winrootdotslink'],
+    ])
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'winrootdotslink')),
+      { code: 'ENOENT' })
     t.end()
   }
 
@@ -3570,6 +3572,90 @@ t.test('drive-relative c:.. is checked for .. after stripping the root', t => {
       cwd,
       onwarn: (c, w, { entry }) =>
         warnings.push([c, w, entry.header.path]),
+    }).end(data)
+    check(cwd, warnings, t)
+  })
+
+  t.end()
+})
+
+t.test('CVE-2026-31802 symlink escape after root strip', t => {
+  const dir = t.testdir({})
+
+  const data = makeTar([
+    {
+      path: 'a/winrootdotsescapelink',
+      type: 'SymbolicLink',
+      linkpath: 'c:..\\..\\..\\..\\foo\\bar',
+    },
+    {
+      path: 'winrootdotdotlink',
+      type: 'SymbolicLink',
+      linkpath: 'c:..',
+    },
+    {
+      path: 'a/posixescapelink',
+      type: 'SymbolicLink',
+      linkpath: '/../../../foo/bar',
+    },
+    {
+      path: 'a/benign',
+      type: 'SymbolicLink',
+      linkpath: 'c:x/../y',
+    },
+    '',
+    '',
+  ])
+
+  const escaping = [
+    'a/winrootdotsescapelink',
+    'winrootdotdotlink',
+    'a/posixescapelink',
+  ]
+
+  const check = (cwd, warnings, t) => {
+    t.strictSame(warnings.filter(w =>
+      w[1] === 'linkpath escapes extraction directory'), escaping.map(p =>
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', p]))
+
+    for (const p of escaping) {
+      t.throws(() => fs.lstatSync(path.resolve(cwd, p)),
+        { code: 'ENOENT' }, 'escaping symlink is not created')
+    }
+
+    // a rooted linkpath that stays inside after stripping is still created
+    if (!isWindows) {
+      const symPath = path.resolve(cwd, 'a/benign')
+      t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
+      t.equal(fs.readlinkSync(symPath), 'c:x/../y')
+    }
+    t.end()
+  }
+
+  const onwarn = warnings => (c, w, { entry }) =>
+    warnings.push([c, w, entry ? entry.header.path : null])
+
+  t.test('async', t => {
+    const warnings = []
+    const cwd = path.resolve(dir, 'async')
+    mkdirp.sync(cwd)
+    new Unpack({
+      cwd,
+      preservePaths: false,
+      onwarn: onwarn(warnings),
+    })
+      .on('close', () => check(cwd, warnings, t))
+      .end(data)
+  })
+
+  t.test('sync', t => {
+    const warnings = []
+    const cwd = path.resolve(dir, 'sync')
+    mkdirp.sync(cwd)
+    new UnpackSync({
+      cwd,
+      preservePaths: false,
+      onwarn: onwarn(warnings),
     }).end(data)
     check(cwd, warnings, t)
   })

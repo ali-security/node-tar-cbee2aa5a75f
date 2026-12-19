@@ -193,6 +193,141 @@ t.test('read fail', t => {
   t.end()
 })
 
+t.test('files filter looks at each parent directory', t => {
+  const Pax = require('../lib/pax.js')
+  const makeTar = require('./make-tar.js')
+  const filter = list({}, ['x', '/abs/dir', 'p//q']).filter
+  t.equal(filter('x/y', {}), true)
+  const deep = 'a/'.repeat(150) + 'b'
+  t.equal(filter('x/' + deep, {}), true)
+  t.equal(filter('/abs/dir/' + deep, {}), true)
+  t.equal(filter('y/' + deep, {}), false)
+  t.equal(filter('/abs/' + deep, {}), false)
+  t.equal(filter('p//q/r', {}), true)
+  t.equal(filter('p/q/r', {}), false)
+
+  const input = makeTar([
+    new Pax({ path: 'x/' + deep }).encode(),
+    { path: 'f', type: 'File', size: 4 },
+    'deep',
+    new Pax({ path: 'y/' + deep }).encode(),
+    { path: 'g', type: 'File', size: 0 },
+    '',
+    '',
+  ])
+  const file = path.resolve(t.testdir({ 'deep.tar': input }), 'deep.tar')
+  const found = []
+  const onentry = entry => found.push(entry.path)
+  return list({ file, onentry }, ['x']).then(() => {
+    list({ file, onentry, sync: true }, ['x'])
+    t.same(found, ['x/' + deep, 'x/' + deep])
+  })
+})
+
+t.test('files filter of a very long path is fast', t => {
+  const filter = list({}, ['x']).filter
+  const long = 'a/'.repeat(500000)
+  t.equal(filter('x/' + long + 'b', {}), true)
+  t.equal(filter('y/' + long + 'b', {}), false)
+  t.equal(filter('/x/' + long + 'b', {}), false)
+  t.end()
+})
+
+// GHSA-r292-9mhp-454m / CVE-2026-73566: the files filter must not
+// recurse once per path segment
+t.test('GHSA-r292-9mhp-454m: deep path does not overflow stack', t => {
+  const makeTar = require('./make-tar.js')
+  // A plain ustar header can only carry ~255 bytes of path, so keep the
+  // segments short enough that the whole path survives the encoding.
+  const deepPath = Array.from({ length: 45 }, (_, i) => 'x' + i).join('/')
+  const data = makeTar([
+    { path: deepPath, type: 'File', size: 0 },
+    '',
+    '',
+  ])
+
+  const listed = []
+  const ignored = []
+  // Pass a files filter that does NOT include deepPath, so the filter
+  // has to look at every parent directory of it.
+  const p = list(
+    { onentry: e => listed.push(e.path) },
+    ['some/other/path']
+  )
+  p.on('ignoredEntry', e => ignored.push(e.path))
+  p.on('end', () => {
+    // deepPath was not in files list; it (and its parents) should be filtered out
+    t.equal(listed.length, 0, 'no entries listed for unmatched deep path')
+    t.same(ignored, [deepPath], 'full deep path reached the filter')
+    t.end()
+  })
+  p.on('error', er => {
+    throw er
+  })
+  p.end(data)
+})
+
+t.test('CVE-2026-73566: GNU long path with 100000 segments', t => {
+  const makeTar = require('./make-tar.js')
+  // far deeper than the call stack can recurse, well under maxMetaEntrySize
+  const deepPath = 'x/'.repeat(99999) + 'x'
+  const size = Buffer.byteLength(deepPath)
+  const body = Buffer.alloc(Math.ceil(size / 512) * 512)
+  body.write(deepPath)
+  // the long body of the NextFileHasLongPath ('L') meta entry is passed
+  // through as a padded Buffer chunk
+  const data = makeTar([
+    { path: '././@LongLink', type: 'NextFileHasLongPath', size },
+    body,
+    { path: 'placeholder', type: 'File', size: 0 },
+    { path: 'some/dir/', type: 'Directory', mode: 0o755 },
+    { path: 'some/dir/a/b/c.txt', type: 'File', size: 0, mode: 0o644 },
+    { path: 'other/file.txt', type: 'File', size: 0, mode: 0o644 },
+    '',
+    '',
+  ])
+
+  const listed = []
+  const ignored = []
+  const p = list({ onentry: e => listed.push(e.path) }, ['some/dir'])
+  p.on('ignoredEntry', e => ignored.push(e.path))
+  p.on('end', () => {
+    t.equal(ignored.length, 2, 'two entries ignored')
+    t.equal(ignored[0].length, deepPath.length, 'long path applied to entry')
+    t.ok(ignored[0] === deepPath, 'deep unmatched path filtered out')
+    t.equal(ignored[1], 'other/file.txt', 'unselected sibling filtered out')
+    t.same(listed, ['some/dir/', 'some/dir/a/b/c.txt'],
+      'selected dir and its children still listed after the deep entry')
+    t.end()
+  })
+  try {
+    p.end(data)
+  } catch (er) {
+    t.fail('listing threw: ' + er.name + ': ' + er.message)
+    t.end()
+  }
+})
+
+t.test('CVE-2026-73566: files filter does not recurse on deep paths', t => {
+  const deepPath = 'x/'.repeat(99999) + 'x'
+  const p = list({}, ['some/other/path'])
+  let ret
+  t.doesNotThrow(() => {
+    ret = p.filter(deepPath, {})
+  }, 'deep path does not overflow the stack')
+  t.equal(ret, false, 'deep unmatched path is not selected')
+
+  // nesting of any depth below a selected dir is still selected
+  const within = list({}, ['some/dir'])
+  t.equal(within.filter('some/dir' + '/y'.repeat(150), {}), true,
+    '150 levels below a selected dir is selected')
+  t.equal(within.filter('some/dir/' + deepPath, {}), true,
+    '100000 levels below a selected dir is selected')
+  t.equal(within.filter('some/other', {}), false,
+    'unselected shallow path is not selected')
+  t.end()
+})
+
 t.test('noResume option', t => {
   const file = path.resolve(__dirname, 'fixtures/tars/file.tar')
   t.test('sync', t => {
